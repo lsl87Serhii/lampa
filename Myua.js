@@ -7,7 +7,7 @@
 
     var PLUGIN_ID = 'myua_online';
     var PLUGIN_NAME = 'MyUA';
-    var PLUGIN_VERSION = '1.2.0';
+    var PLUGIN_VERSION = '1.3.0';
     var STORAGE_PREFIX = 'myua_';
 
     // Необов'язковий власний проксі (залиште порожнім для прямого доступу)
@@ -88,7 +88,7 @@
     }
 
     function getCustomProxy() {
-        return String(getStorage('proxy_url', DEFAULT_PROXY) || '').trim().replace(/\/+$/, '');
+        return String(getStorage('proxy_url', DEFAULT_PROXY) || DEFAULT_PROXY).trim().replace(/\/+$/, '');
     }
 
     function getSourceMeta(sourceId) {
@@ -406,19 +406,56 @@
         return items;
     }
 
+    function extractPublishedVideo(html, base) {
+        var result = [], seen = {}, text = String(html || '');
+        function add(value, label, type) {
+            var u = absUrl(base, value);
+            if (!u || !/^https:\/\//i.test(u) || seen[u]) return;
+            if (!/\.(?:mp4|m3u8|webm)(?:[?#]|$)/i.test(u) &&
+                !/^(?:video\/(?:mp4|webm)|application\/(?:vnd\.apple\.mpegurl|x-mpegurl))$/i.test(type || '')) return;
+            seen[u] = true;
+            result.push({title: label || 'Відео ' + (result.length + 1), url:u, sourceName:'Прямий потік'});
+        }
+        var video = /<video\b[^>]*>[\s\S]*?<\/video\s*>|<video\b[^>]*>/gi, m;
+        while ((m = video.exec(text))) {
+            var opening = m[0].match(/^<video\b[^>]*>/i);
+            add(attr(opening[0], 'src'), attr(opening[0], 'title'), attr(opening[0], 'type'));
+            var src = /<source\b[^>]*>/gi, v;
+            while ((v = src.exec(m[0]))) {
+                add(attr(v[0], 'src'), attr(v[0], 'title') || attr(v[0], 'label'), attr(v[0], 'type'));
+            }
+        }
+        var scripts = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+        function scan(node, depth) {
+            if (!node || depth > 12 || typeof node !== 'object') return;
+            if (Array.isArray(node)) { node.forEach(function(x) { scan(x, depth + 1); }); return; }
+            if (node['@type'] === 'VideoObject' || (Array.isArray(node['@type']) && node['@type'].indexOf('VideoObject') >= 0)) {
+                // Only explicit contentUrl; embedUrl is not a direct video stream.
+                add(node.contentUrl, node.name, node.encodingFormat);
+            }
+            if (node['@graph']) scan(node['@graph'], depth + 1);
+            if (node.video) scan(node.video, depth + 1);
+        }
+        while ((m = scripts.exec(text))) {
+            if (attr(m[1], 'type') !== 'application/ld+json') continue;
+            try { scan(JSON.parse(m[2]), 0); } catch(e) {}
+        }
+        return result;
+    }
+
     function loadStreamsFromPage(source, pageUrl, cb) {
         request({
             url: pageUrl,
             referer: source.host + '/',
             success: function (html) {
                 var iframes = extractPlayerIframes(source, html, pageUrl);
+                var collected = extractPublishedVideo(html, pageUrl);
                 if (!iframes.length) {
-                    cb(new Error('На сторінці не знайдено підтримуваного плеєра або прямого відеопотоку.'), []);
+                    cb(null, collected);
                     return;
                 }
 
                 var pending = iframes.length;
-                var collected = [];
                 var done = function () {
                     pending--;
                     if (pending <= 0) {
@@ -436,7 +473,7 @@
                             url: playerUrl,
                             referer: pageUrl,
                             success: function (playerHtml) {
-                                var streams = extractHlsFromPlayerHtml(playerHtml);
+                                var streams = extractPublishedVideo(playerHtml, playerUrl).concat(extractHlsFromPlayerHtml(playerHtml));
                                 for (var j = 0; j < streams.length; j++) {
                                     collected.push({
                                         title: streams[j].title,
@@ -596,11 +633,26 @@
             if (!destroyed) this.activity.toggle();
         };
 
-        this.renderStreams = function (items, source) {
+        this.renderStreams = function (items, source, pageUrl) {
             body.empty();
 
             if (!items || !items.length) {
-                this.showMessage('На джерелі «' + source.name + '» не отримано підтримуваного прямого відеопотоку.');
+                this.showMessage('На джерелі «' + source.name + '» немає доступного прямого відеопотоку. Не всі зовнішні плеєри підтримують відтворення у Lampa.');
+                if (pageUrl && /^https:\/\//i.test(pageUrl)) {
+                    var link = $('<div class="selector" style="padding:1em;margin-bottom:.5em;background:rgba(255,255,255,.09);border-radius:.5em;">Відкрити сторінку джерела</div>');
+                    link.on('hover:enter', function () {
+                        if (typeof window.open === 'function') window.open(pageUrl, '_blank', 'noopener,noreferrer');
+                    });
+                    body.append(link);
+                }
+                var test = $('<div class="selector" style="padding:1em;background:rgba(255,255,255,.09);border-radius:.5em;">Перевірити плеєр (тестове відео)</div>');
+                test.on('hover:enter', function () {
+                    var sample = {title:'MyUA — тестове CC0 відео',url:'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4'};
+                    Lampa.Player.play(sample);
+                    Lampa.Player.playlist([sample]);
+                });
+                body.append(test);
+                if (!destroyed) this.activity.toggle();
                 return;
             }
 
@@ -700,7 +752,7 @@
                         loadStreamsFromPage(src, item.url, function (err, streams) {
                             if (destroyed || token !== streamToken) return;
                             if (err) return comp.showMessage(err.message);
-                            comp.renderStreams(streams, src);
+                            comp.renderStreams(streams, src, item.url);
                         });
                     });
                     body.append(row);
