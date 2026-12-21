@@ -7,7 +7,7 @@
 
     var PLUGIN_ID = 'myua_online';
     var PLUGIN_NAME = 'MyUA';
-    var PLUGIN_VERSION = '1.3.0';
+    var PLUGIN_VERSION = '1.4.0';
     var STORAGE_PREFIX = 'myua_';
 
     // Необов'язковий власний проксі (залиште порожнім для прямого доступу)
@@ -295,7 +295,9 @@
             var yearMatch = inside.match(/(?:th-subtitle[^>]*>|(?:рік|год)\s*[:–-]?\s*)(?:\s*<span[^>]*>)?\s*((?:19|20)\d{2})/i);
             if (!yearMatch && source.id === 'uafilm') yearMatch = near.match(/((?:19|20)\d{2})\s*рік/i);
             if (!yearMatch && source.id === 'eneyida') yearMatch = near.match(/\/xfsearch\/year\/((?:19|20)\d{2})\//i);
-            results.push({title:title, url:href, year:yearMatch ? yearMatch[1] : '', source:source.id, sourceName:source.name});
+            var image = img ? absUrl(source.host, attr(img[0], 'data-src') || attr(img[0], 'src')) : '';
+            if (image && /(?:placeholder|default\.png|blank\.)/i.test(image)) image = '';
+            results.push({title:title, url:href, year:yearMatch ? yearMatch[1] : '', source:source.id, sourceName:source.name, image:image});
             seen[href] = true;
             if (results.length >= 40) break;
         }
@@ -408,21 +410,21 @@
 
     function extractPublishedVideo(html, base) {
         var result = [], seen = {}, text = String(html || '');
-        function add(value, label, type) {
+        function add(value, label, type, picture) {
             var u = absUrl(base, value);
             if (!u || !/^https:\/\//i.test(u) || seen[u]) return;
             if (!/\.(?:mp4|m3u8|webm)(?:[?#]|$)/i.test(u) &&
                 !/^(?:video\/(?:mp4|webm)|application\/(?:vnd\.apple\.mpegurl|x-mpegurl))$/i.test(type || '')) return;
             seen[u] = true;
-            result.push({title: label || 'Відео ' + (result.length + 1), url:u, sourceName:'Прямий потік'});
+            result.push({title: label || 'Відео ' + (result.length + 1), url:u, sourceName:'Прямий потік',poster:absUrl(base,picture)});
         }
         var video = /<video\b[^>]*>[\s\S]*?<\/video\s*>|<video\b[^>]*>/gi, m;
         while ((m = video.exec(text))) {
             var opening = m[0].match(/^<video\b[^>]*>/i);
-            add(attr(opening[0], 'src'), attr(opening[0], 'title'), attr(opening[0], 'type'));
+            add(attr(opening[0], 'src'), attr(opening[0], 'title'), attr(opening[0], 'type'),attr(opening[0], 'poster'));
             var src = /<source\b[^>]*>/gi, v;
             while ((v = src.exec(m[0]))) {
-                add(attr(v[0], 'src'), attr(v[0], 'title') || attr(v[0], 'label'), attr(v[0], 'type'));
+                add(attr(v[0], 'src'), attr(v[0], 'title') || attr(v[0], 'label'), attr(v[0], 'type'),attr(opening[0], 'poster'));
             }
         }
         var scripts = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
@@ -431,7 +433,7 @@
             if (Array.isArray(node)) { node.forEach(function(x) { scan(x, depth + 1); }); return; }
             if (node['@type'] === 'VideoObject' || (Array.isArray(node['@type']) && node['@type'].indexOf('VideoObject') >= 0)) {
                 // Only explicit contentUrl; embedUrl is not a direct video stream.
-                add(node.contentUrl, node.name, node.encodingFormat);
+                add(node.contentUrl, node.name, node.encodingFormat, typeof node.thumbnailUrl === 'string' ? node.thumbnailUrl : '');
             }
             if (node['@graph']) scan(node['@graph'], depth + 1);
             if (node.video) scan(node.video, depth + 1);
@@ -478,6 +480,7 @@
                                     collected.push({
                                         title: streams[j].title,
                                         url: streams[j].url,
+                                        poster: streams[j].poster || '',
                                         player: playerUrl,
                                         sourceName: source.name
                                     });
@@ -568,6 +571,28 @@
      * Компонент Lampa для перегляду
      * ------------------------------------------------------------------ */
 
+    function movieArt(movie, kind) {
+        var p = String(movie[kind + '_path'] || '');
+        if (/^https:\/\//i.test(p)) return p;
+        if (/^\/[A-Za-z0-9._-]+$/.test(p)) return 'https://image.tmdb.org/t/p/' + (kind === 'backdrop' ? 'w780' : 'w342') + p;
+        return '';
+    }
+
+    function visualCard(title, detail, picture, landscape, interactive) {
+        var row = $('<div class="' + (interactive === false ? '' : 'selector ') + 'myua-card" style="position:relative;display:flex;align-items:center;gap:1em;padding:.8em;border-radius:.9em;background:rgba(255,255,255,.075);margin-bottom:.7em;overflow:hidden;"></div>');
+        if (picture && /^https:\/\//i.test(picture)) {
+            var img = $('<img alt="" style="display:block;width:' + (landscape ? '9.6em;height:5.4em;' : '4.7em;height:7em;') + 'flex-shrink:0;object-fit:cover;border-radius:.55em;background:#27272a;">');
+            img.attr('src', picture);
+            img.on('error',function(){img.hide();});
+            row.append(img);
+        }
+        var labels = $('<div style="min-width:0;flex:1;"></div>');
+        labels.append($('<div style="font-size:1.1em;font-weight:600;line-height:1.3;overflow-wrap:anywhere;">').text(title || 'Відео'));
+        if (detail) labels.append($('<div style="font-size:.85em;opacity:.7;margin-top:.35em;line-height:1.35;">').text(detail));
+        row.append(labels);
+        return row;
+    }
+
     function OnlineComponent(object) {
         var comp = this;
         var scroll = new Lampa.Scroll({ mask: true, over: true });
@@ -575,6 +600,9 @@
         var body = $('<div class="myua-list" style="padding: 1em;"></div>');
         var movie = object.movie || {};
         var meta = extractTitleYear(movie);
+        var poster = movieArt(movie, 'poster');
+        var backdrop = movieArt(movie, 'backdrop') || poster;
+        var artRow = visualCard(meta.title, [meta.year, 'Обкладинка фільму'].filter(Boolean).join(' · '), backdrop, true, false);
         var sources = getEnabledSources();
         var activeSourceId = getStorage('last_source', sources.length ? sources[0].id : 'toloka');
         var token = 0, destroyed = false;
@@ -585,6 +613,7 @@
 
         this.create = function () {
             this.activity.loader(true);
+            scroll.body().append(artRow);
             scroll.body().append(body);
             html.append(scroll.render());
 
@@ -639,10 +668,9 @@
             if (!items || !items.length) {
                 this.showMessage('На джерелі «' + source.name + '» немає доступного прямого відеопотоку. Не всі зовнішні плеєри підтримують відтворення у Lampa.');
                 if (pageUrl && /^https:\/\//i.test(pageUrl)) {
-                    var link = $('<div class="selector" style="padding:1em;margin-bottom:.5em;background:rgba(255,255,255,.09);border-radius:.5em;">Відкрити сторінку джерела</div>');
-                    link.on('hover:enter', function () {
-                        if (typeof window.open === 'function') window.open(pageUrl, '_blank', 'noopener,noreferrer');
-                    });
+                    var link = $('<a class="selector" target="_blank" rel="noopener noreferrer" style="display:block;color:inherit;text-decoration:none;padding:1em;margin-bottom:.5em;background:rgba(255,255,255,.09);border-radius:.5em;">Відкрити сторінку джерела ↗</a>');
+                    link.attr('href',pageUrl);
+                    link.on('hover:enter', function () { if (typeof window.open === 'function') window.open(pageUrl, '_blank', 'noopener,noreferrer'); });
                     body.append(link);
                 }
                 var test = $('<div class="selector" style="padding:1em;background:rgba(255,255,255,.09);border-radius:.5em;">Перевірити плеєр (тестове відео)</div>');
@@ -657,10 +685,7 @@
             }
 
             items.forEach(function (item) {
-                var row = $('<div class="selector" style="padding:0.85em 1em;margin-bottom:0.5em;border-radius:0.5em;background:rgba(255,255,255,0.08);display:flex;justify-content:space-between;align-items:center;">' +
-                    '<div style="font-size:1.05em;">' + esc(item.title) + '</div>' +
-                    '<div style="font-size:0.85em;opacity:0.65;">' + esc(item.sourceName || source.name) + '</div>' +
-                '</div>');
+                var row = visualCard(item.title, (item.sourceName || source.name) + ' · Відтворити', item.poster || backdrop, true, true);
 
                 row.on('hover:enter', function () {
                     Lampa.Player.play({
@@ -744,8 +769,7 @@
                 if (!live()) return;
                 body.empty();
                 matches.forEach(function (item) {
-                    var row = $('<div class="selector" style="padding:0.85em 1em;margin-bottom:0.5em;border-radius:0.5em;background:rgba(255,255,255,0.08);">' +
-                        esc(item.title) + (item.year ? ' · ' + esc(item.year) : ' · рік не підтверджено') + '</div>');
+                    var row = visualCard(item.title, [item.year || 'Рік не підтверджено',src.name,'Перевірити відео'].join(' · '), item.image || poster, false, true);
                     row.on('hover:enter', function () {
                         var streamToken = ++token;
                         comp.activity.loader(true);
@@ -931,6 +955,7 @@
     function init() {
         if (initialized) return;
         initialized = true;
+        if (DEFAULT_PROXY && !getStorage('proxy_url', '')) setStorage('proxy_url', DEFAULT_PROXY);
         Lampa.Component.add(PLUGIN_ID, OnlineComponent);
         registerSettings();
         addCardButton();
